@@ -1,0 +1,361 @@
+=====================================================================
+ AWS EC2 TO AZURE MIGRATION LAB  -  COMMAND NOTES
+ Terraform + AWS CLI + Azure CLI + Azure Migrate (Azure Catalyst)
+ Abby Shawkat  |  Windows PowerShell  |  Dec 12-14, 2026
+=====================================================================
+
+HOW TO READ THESE NOTES
+- [PC]   = run in PowerShell on your own computer
+- [APPL] = run inside the discovery appliance VM (RDP, appl-abby)
+- [REPL] = run inside the replication appliance VM (RDP, repl-abby)
+- [EC2]  = run inside the AWS EC2 server (RDP, EC2AMAZ-KCV63V9)
+- Values in <angle brackets> are placeholders. Never save real
+  passwords, keys, tenant IDs or subscription IDs in these notes.
+- Read-Host lines: paste them ALONE, press Enter, then type the value.
+
+
+---------------------------------------------------------------------
+PART 0 - TOOLS AND LOGIN
+---------------------------------------------------------------------
+
+[PC] Install tools (one time)
+  winget install Hashicorp.Terraform
+    Purpose: installs Terraform (infrastructure as code tool).
+  (AWS CLI and Azure CLI installed from their official installers.
+   Close and reopen PowerShell after installing so the commands work.)
+
+  terraform -version
+    Purpose: confirms Terraform is installed.
+
+[PC] AWS login
+  aws configure
+    Purpose: saves the IAM user's access key, secret key, region
+    and output format so the AWS CLI and Terraform can use them.
+    Answers: Access Key ID, Secret Access Key, us-east-1, json
+
+  aws configure set region us-east-1
+  aws configure set output json
+    Purpose: fixes the region/output if the wrong text was saved.
+
+  aws sts get-caller-identity
+    Purpose: proves AWS login works (shows account and IAM user).
+
+[PC] Azure login
+  az login
+    Purpose: signs in to Azure. Press Enter at the subscription prompt.
+
+  az account set --subscription "Azure subscription 1"
+  az account show
+    Purpose: picks the subscription and proves Azure login works.
+
+
+---------------------------------------------------------------------
+PART 1 - PROJECT FOLDER AND GITHUB PRIVACY (.gitignore)
+---------------------------------------------------------------------
+
+[PC]
+  New-Item -ItemType Directory -Force -Path "$HOME\aws-to-azure-migrate\aws-side","$HOME\aws-to-azure-migrate\azure-side"
+  cd "$HOME\aws-to-azure-migrate"
+    Purpose: one project folder with two Terraform roots
+    (aws-side and azure-side), each with its own state.
+
+  Set-Content -Path .gitignore -Value ".terraform/","*.tfstate","*.tfstate.*","*.tfvars","*.csv"
+    Purpose: keeps secrets OUT of GitHub.
+      .terraform/   = downloaded provider plugins (large, not needed)
+      *.tfstate     = Terraform state (contains IPs, IDs, secrets)
+      *.tfstate.*   = state backups
+      *.tfvars      = your variable values (passwords!)
+      *.csv         = exported AWS access key files
+
+  Get-Content .gitignore
+    Purpose: confirms the five lines are there.
+
+
+---------------------------------------------------------------------
+PART 2 - AWS SIDE (SOURCE ENVIRONMENT)
+---------------------------------------------------------------------
+
+HOW FILES WERE WRITTEN
+  Set-Content -Path aws-side\main.tf -Value @'
+  ...terraform code...
+  '@
+    Purpose: creates/overwrites a file. Single quotes @' '@ stop
+    PowerShell from changing ${var.x} text. The closing '@ must be
+    at the very start of its own line.
+  Add-Content -Path aws-side\main.tf -Value @' ... '@
+    Purpose: appends the next block to the same file.
+
+FILES IN aws-side
+  variables.tf  : aws_region, yourname, windows_ami, instance_type
+                  (t3.medium), admin_password (sensitive)
+  terraform.tfvars : your values (gitignored)
+  main.tf       : provider aws ~> 5.0, VPC 10.0.0.0/16, internet
+                  gateway, subnet 10.0.1.0/24, route table,
+                  security group (443, RDP 3389 from my IP only,
+                  WinRM 5985 from the appliance IP only),
+                  IAM role + policy + instance profile for Azure
+                  Migrate, EC2 Windows Server 2022 (gp3 30 GB,
+                  user_data sets the Administrator password),
+                  IAM service user + access key for Azure Migrate.
+  outputs.tf    : instance ID, public/private IP, access key ID,
+                  secret (sensitive), region
+
+[PC] Password into tfvars without showing it on screen
+  $pw = Read-Host "EC2 admin password"
+  Add-Content -Path aws-side\terraform.tfvars -Value "admin_password = `"$pw`""
+    Purpose: stores the password in the gitignored tfvars file.
+
+[PC] Newest Windows Server 2022 AMI
+  $ami = aws ec2 describe-images --region us-east-1 --owners amazon --filters "Name=name,Values=Windows_Server-2022-English-Full-Base-*" "Name=state,Values=available" --query "sort_by(Images, &CreationDate)[-1].ImageId" --output text
+  Add-Content -Path aws-side\terraform.tfvars -Value "windows_ami = `"$ami`""
+    Purpose: the default AMI was outdated; this finds the newest one.
+
+[PC] Lock RDP to my home IP
+  $myip = "<your-home-ip>"     (look it up, e.g. whatismyip)
+  (Get-Content aws-side\main.tf) -replace 'MYIP', $myip | Set-Content aws-side\main.tf
+    Purpose: replaces the MYIP placeholder so only my IP can RDP.
+
+[PC] Build AWS
+  cd "$HOME\aws-to-azure-migrate\aws-side"
+  terraform init       Purpose: downloads the AWS provider.
+  terraform plan       Purpose: preview (expect 14 to add).
+  terraform apply      Purpose: builds it (type yes). Result: 14 added.
+
+[PC] Connect to the EC2 server
+  $ec2ip = terraform output -raw ec2_public_ip
+  mstsc /v:$ec2ip
+    Username: EC2AMAZ-KCV63V9\Administrator  (workgroup format)
+
+[PC] After a restart the public IP changes - refresh outputs
+  terraform apply -refresh-only
+    Purpose: updates outputs (new IP) without changing resources.
+
+
+---------------------------------------------------------------------
+PART 3 - AZURE SIDE (TARGET ENVIRONMENT)
+---------------------------------------------------------------------
+
+FILES IN azure-side
+  main.tf : provider azurerm ~> 3.0 (+ null), rg-migrate-source-abby,
+            VNet 10.1.0.0/16 + subnet snet-migrate 10.1.1.0/24,
+            rg-migrate-target-abby, storage stmigrateabby,
+            Log Analytics, Recovery Services vault rsv-migrate-abby
+            (soft_delete_enabled = true), NSG,
+            discovery appliance VM vm-mig-appl-abby
+            (computer_name appl-abby, Standard_D4s_v4, 127 GB disk),
+            replication appliance VM vm-mig-repl-abby
+            (computer_name repl-abby, Standard_D4s_v4).
+  variables.tf : yourname, location (East US), tags,
+            appliance_admin_password, replication_admin_password
+
+[PC]
+  cd "$HOME\aws-to-azure-migrate\azure-side"
+  $ap = Read-Host "Appliance admin password"
+  Add-Content terraform.tfvars "appliance_admin_password = `"$ap`""
+  terraform init
+  terraform apply
+
+[PC] Vault already existed after a failed apply - import it
+  $sub = az account show --query id -o tsv
+  terraform import azurerm_recovery_services_vault.main "/subscriptions/$sub/resourceGroups/rg-migrate-source-abby/providers/Microsoft.RecoveryServices/vaults/rsv-migrate-abby"
+    Purpose: tells Terraform to manage the vault Azure already made.
+
+[PC] VM size / quota checks
+  az vm list-skus --location eastus --size Standard_D4s_v4 --all -o table
+    Purpose: shows if a size is offered (Restrictions = None).
+  az vm list-usage --location eastus -o table
+    Purpose: shows vCPU quota per VM family and the regional total.
+
+[PC] Connect to the appliances
+  mstsc /v:(terraform output -raw appliance_public_ip)
+    Username: appl-abby\migrateadmin
+  mstsc /v:(terraform output -raw replication_appliance_public_ip)
+    Username: repl-abby\replicationadmin
+  Tip: only one RDP window per VM, or the first one disconnects.
+
+
+---------------------------------------------------------------------
+PART 4 - DISCOVERY APPLIANCE + BYOAAD WORKAROUND
+---------------------------------------------------------------------
+
+PROBLEM: Appliance "Login" failed with AADSTS530035
+(BlockedBySecurityDefaults). New tenants block device code sign-in.
+FIX: Bring Your Own Azure AD app (BYOAAD) with certificate sign-in.
+
+[APPL] 1. Create a certificate
+  $certname = "migrate-appliance-appmigabby"
+  $cert = New-SelfSignedCertificate -Subject "CN=$certname" -CertStoreLocation "Cert:\CurrentUser\My" -KeyExportPolicy Exportable -KeySpec Signature -KeyLength 2048 -KeyAlgorithm RSA -HashAlgorithm SHA256
+  Export-Certificate -Cert $cert -FilePath "$HOME\Desktop\$certname.cer"
+    Purpose: public part, uploaded to the Entra app.
+  $pfxpw = Read-Host "Password for the .pfx file" -AsSecureString
+  Export-PfxCertificate -Cert $cert -FilePath "$HOME\Desktop\$certname.pfx" -Password $pfxpw
+  Import-PfxCertificate -FilePath "$HOME\Desktop\$certname.pfx" -CertStoreLocation Cert:\LocalMachine\My -Password $pfxpw
+    Purpose: private key goes into the machine store the appliance uses.
+  $cert.Thumbprint
+    Purpose: needed for the registry step.
+
+[Portal] 2. Entra ID > App registrations > New registration
+  Name: migrate-appliance-appmigabby, single tenant.
+  Certificates & secrets > Upload certificate (.cer).
+  Resource group rg-migrate-source-abby > Access control (IAM) >
+  Add role assignment > Contributor > the app.
+
+[PC] 3. Get the app's IDs
+  az ad app list --display-name migrate-appliance-appmigabby --query "[0].{appId:appId,objectId:id}" -o table
+  az ad sp show --id <appId> --query id -o tsv
+    Purpose: client ID, object ID and service principal object ID.
+
+[APPL] 4. Tell the appliance to use the app (registry)
+  $registryPath = "HKLM:\SOFTWARE\Microsoft\AzureAppliance"
+  $entries = [ordered]@{
+      "LocalCertThumbprint"                      = "<thumbprint>"
+      "AzureMigrateApplianceAadAppCertThumbPrint" = "<thumbprint>"
+      "AgentServiceCommAadAppClientId"           = "<appId>"
+      "AzureMigrateApplianceAadAppClientId"      = "<appId>"
+      "AgentServiceCommAadAppObjectId"           = "<objectId>"
+      "AgentServiceCommAadAppName"               = "migrate-appliance-appmigabby"
+      "AgentServiceCommAadAppSpnObjectId"        = "<spObjectId>"
+      "AzureMigrateApplianceAadAppTenantId"      = "<tenantId>"
+  }
+  if (-not (Test-Path $registryPath)) { New-Item -Path $registryPath -Force | Out-Null }
+  foreach ($e in $entries.GetEnumerator()) {
+      New-ItemProperty -Path $registryPath -Name $e.Key -Value $e.Value -PropertyType String -Force | Out-Null
+  }
+  Get-ItemProperty $registryPath | Format-List
+    Purpose: appliance signs in as the app with the certificate
+    instead of device code. Result: "Logged in as <appId>" >
+    Register > "The appliance has been successfully registered."
+
+
+---------------------------------------------------------------------
+PART 5 - DISCOVERY AND ASSESSMENT
+---------------------------------------------------------------------
+
+[PC] Allow WinRM 5985 from the appliance only (aws-side main.tf)
+  $applIp = terraform output -raw appliance_public_ip   (in azure-side)
+  Added an ingress rule: port 5985, cidr "$applIp/32",
+  description "WinRM HTTP from Azure Migrate appliance", then
+  terraform apply in aws-side (1 changed).
+
+[EC2] Windows Firewall rule
+  New-NetFirewallRule -DisplayName "WinRM from Azure Migrate appliance" -Direction Inbound -Protocol TCP -LocalPort 5985 -RemoteAddress <appliance-ip> -Action Allow
+  Get-NetFirewallRule -DisplayName "WinRM from Azure Migrate appliance" | Select-Object DisplayName, Enabled, Direction, Action
+
+[APPL] Test the connection
+  Test-NetConnection <ec2-public-ip> -Port 5985
+    Purpose: TcpTestSucceeded True = network path open.
+  $c = Get-Credential -UserName "EC2AMAZ-KCV63V9\Administrator" -Message "AWS EC2 server password"
+  Test-WSMan <ec2-public-ip> -Authentication Negotiate -Credential $c
+    Purpose: proves WinRM login works. The plain "Administrator"
+    name failed (Access denied); workgroup servers need
+    COMPUTERNAME\user.
+
+[Appliance web app] Edited the credential to
+  EC2AMAZ-KCV63V9\Administrator > Validation successful >
+  Start discovery. Inventory: 1 server, EC2AMAZ-KCV63V9.
+
+[Portal] Azure Catalyst > migrate-project-abby > Plan >
+  Assessments > Create assessment "assess-aws-ec2-abby"
+  Result: Ready 1, Standard_D2as_v5 + StandardSSD_E4,
+  about $95.65/month, Lift and shift (Rehost).
+
+
+---------------------------------------------------------------------
+PART 6 - REPLICATION APPLIANCE (WHERE THE LAB STOPPED)
+---------------------------------------------------------------------
+
+[Portal] Migrations > classic "Azure Migrate: Server Migration" >
+  Discover > Azure VM, Physical or other, East US > Create resources
+  > Generate key.
+
+[Portal] Security Defaults turned OFF temporarily (device code
+  sign-in is required for the replication appliance, no BYOAAD
+  option) and turned back ON right after.
+[PC] az login --use-device-code
+    Purpose: test that device code sign-in works.
+
+[REPL] Download and install
+  Edge: https://aka.ms/V2ARcmApplianceCreationPowershellZip > Extract
+  cd "$env:USERPROFILE\Downloads\DRAppliance\DRAppliance"
+  Set-ExecutionPolicy -Scope Process Bypass -Force
+    Purpose: allow the script in this window only.
+  .\DRInstaller.ps1
+
+ISSUE 1: "at least 600 GB free space is required" (C: had 103 GB)
+[PC] Resize only the replication VM disk (line 253 in main.tf)
+  Select-String -Path main.tf -Pattern 'resource "azurerm_windows_virtual_machine"|disk_size_gb|storage_account_type'
+  $f = Get-Content main.tf
+  $f[252] = '    disk_size_gb         = 1024'
+  Set-Content main.tf $f
+  terraform plan -no-color | Select-String 'will be|->'
+    Purpose: confirm only 127 -> 1024 changes, nothing destroyed.
+  terraform apply
+[REPL] Extend C: into the new space
+  Update-HostStorageCache
+  $max = (Get-PartitionSupportedSize -DriveLetter C).SizeMax
+  Resize-Partition -DriveLetter C -Size $max
+  [math]::Round((Get-Volume -DriveLetter C).SizeRemaining / 1GB)
+    Result: 1000 GB free > installer: "Installation completed
+    successfully."
+
+ISSUE 2: "Memory and CPU validation failed - server has only 2 CPU
+cores, 8 recommended."
+[REPL]
+  Get-CimInstance Win32_Processor | Select-Object NumberOfCores, NumberOfLogicalProcessors
+    Result: 2 cores, 4 logical. D-series v4 = 2 vCPUs per core, and
+    the check counts physical cores.
+[PC]
+  az vm list-usage --location eastus -o table | Select-String "DSv2|Total Regional"
+  az vm list-skus --location eastus --size Standard_DS4_v2 --all -o table
+    Result: DS4_v2 (8 cores, no hyperthreading) =
+    NotAvailableForSubscription. Regional quota = 10 vCPUs.
+    Decision: stop here and tear down (documented blocker).
+
+
+---------------------------------------------------------------------
+PART 7 - TEARDOWN
+---------------------------------------------------------------------
+
+[PC] AWS
+  cd "$HOME\aws-to-azure-migrate\aws-side"
+  terraform destroy          Result: 14 destroyed.
+
+[PC] Azure
+  cd "$HOME\aws-to-azure-migrate\azure-side"
+  terraform destroy
+    Stopped: resource group still held Azure Migrate's own resources.
+  az resource list -g rg-migrate-source-abby --query "[].{name:name, type:type}" -o table
+    Purpose: see what is left before deleting.
+  az group delete --name rg-migrate-source-abby --yes
+  az group exists --name rg-migrate-source-abby      (false)
+  terraform destroy          Purpose: clears Terraform's records.
+
+[AWS console] IAM > Users > terraform-migrate-lab
+  Removed IAMFullAccess + inline policy (Permissions = 0).
+  Security credentials > access key > Deactivate > Delete.
+
+[PC] Entra app registration check
+  az ad app list --display-name migrate-appliance-appmigabby --query "[].displayName" -o tsv
+    Purpose: empty result = app is gone.
+
+[Portal] Security Defaults = Enabled (confirmed).
+
+
+---------------------------------------------------------------------
+PAUSE / RESUME (if you redo the lab)
+---------------------------------------------------------------------
+  az vm deallocate --ids $(az vm list --query "[?contains(name,'vm-mig')].id" -o tsv)
+  aws ec2 stop-instances --instance-ids <instance-id>
+    Purpose: stop compute charges while away.
+  On resume: start the VMs, then terraform apply -refresh-only
+  in aws-side (the EC2 public IP changes).
+
+
+---------------------------------------------------------------------
+SAFETY CHECKLIST BEFORE POSTING
+---------------------------------------------------------------------
+  - Never post: passwords, secret keys, access key IDs (AKIA...),
+    account / tenant / subscription IDs, emails, public IPs,
+    project keys, MAC addresses.
+  - Check git status before every push; .tfvars/.tfstate must not
+    appear.
