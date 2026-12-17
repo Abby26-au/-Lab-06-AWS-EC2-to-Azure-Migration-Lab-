@@ -6,7 +6,11 @@ Cross-cloud migration of a Windows Server 2022 EC2 instance to Azure, built with
 
 ## Video walkthrough
 
-[![Lab 06 walkthrough](https://cdn.loom.com/sessions/thumbnails/3b52e691d9a74e93b560e1c943428a23-with-play.gif)](https://www.loom.com/share/3b52e691d9a74e93b560e1c943428a23)
+▶️ **[Watch the Lab 06 walkthrough on Loom](https://www.loom.com/share/3b52e691d9a74e93b560e1c943428a23)**
+
+
+
+
 
 ## What I built
 
